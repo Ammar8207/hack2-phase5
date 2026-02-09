@@ -1,0 +1,168 @@
+name: Deploy to Kubernetes
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME_BACKEND: ${{ github.repository }}/todo-backend
+  IMAGE_NAME_FRONTEND: ${{ github.repository }}/todo-frontend
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+    
+    - name: Log in to Container Registry
+      uses: docker/login-action@v3
+      with:
+        registry: ${{ env.REGISTRY }}
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    
+    - name: Extract metadata (backend)
+      id: meta-backend
+      uses: docker/metadata-action@v5
+      with:
+        images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME_BACKEND }}
+        tags: |
+          type=ref,event=branch
+          type=ref,event=pr
+          type=semver,pattern={{version}}
+          type=semver,pattern={{major}}.{{minor}}
+          type=sha
+    
+    - name: Build and push backend
+      uses: docker/build-push-action@v5
+      with:
+        context: ./backend
+        push: true
+        tags: ${{ steps.meta-backend.outputs.tags }}
+        labels: ${{ steps.meta-backend.outputs.labels }}
+    
+    - name: Extract metadata (frontend)
+      id: meta-frontend
+      uses: docker/metadata-action@v5
+      with:
+        images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME_FRONTEND }}
+        tags: |
+          type=ref,event=branch
+          type=ref,event=pr
+          type=semver,pattern={{version}}
+          type=semver,pattern={{major}}.{{minor}}
+          type=sha
+    
+    - name: Build and push frontend
+      uses: docker/build-push-action@v5
+      with:
+        context: ./frontend
+        push: true
+        tags: ${{ steps.meta-frontend.outputs.tags }}
+        labels: ${{ steps.meta-frontend.outputs.labels }}
+
+  deploy-to-cloud:
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+    
+    - name: Set up kubectl
+      uses: azure/setup-kubectl@v3
+    
+    - name: Set up Helm
+      uses: azure/setup-helm@v3
+      with:
+        version: '3.12.0'
+    
+    # For Azure AKS
+    - name: Azure Login
+      if: ${{ vars.CLOUD_PROVIDER == 'azure' }}
+      uses: azure/login@v1
+      with:
+        creds: ${{ secrets.AZURE_CREDENTIALS }}
+    
+    - name: Set AKS context
+      if: ${{ vars.CLOUD_PROVIDER == 'azure' }}
+      uses: azure/aks-set-context@v3
+      with:
+        resource-group: ${{ vars.AZURE_RESOURCE_GROUP }}
+        cluster-name: ${{ vars.AZURE_CLUSTER_NAME }}
+    
+    # For Google Cloud GKE
+    - name: Authenticate to Google Cloud
+      if: ${{ vars.CLOUD_PROVIDER == 'gcp' }}
+      uses: google-github-actions/auth@v1
+      with:
+        credentials_json: ${{ secrets.GCP_CREDENTIALS }}
+    
+    - name: Set up Cloud SDK
+      if: ${{ vars.CLOUD_PROVIDER == 'gcp' }}
+      uses: google-github-actions/setup-gcloud@v1
+    
+    - name: Get GKE credentials
+      if: ${{ vars.CLOUD_PROVIDER == 'gcp' }}
+      run: |
+        gcloud container clusters get-credentials ${{ vars.GKE_CLUSTER_NAME }} \
+          --region ${{ vars.GKE_REGION }} \
+          --project ${{ vars.GCP_PROJECT_ID }}
+    
+    # For Oracle Cloud OKE
+    - name: Set up OKE context
+      if: ${{ vars.CLOUD_PROVIDER == 'oracle' }}
+      run: |
+        mkdir -p $HOME/.kube
+        echo "${{ secrets.KUBE_CONFIG }}" | base64 -d > $HOME/.kube/config
+    
+    # Deploy Dapr components
+    - name: Deploy Dapr components
+      run: |
+        kubectl apply -f dapr/components/
+    
+    # Deploy application
+    - name: Deploy application
+      run: |
+        kubectl apply -f k8s/
+        kubectl set image deployment/todo-backend backend=${{ env.REGISTRY }}/${{ env.IMAGE_NAME_BACKEND }}:${{ github.sha }}
+        kubectl set image deployment/todo-frontend frontend=${{ env.REGISTRY }}/${{ env.IMAGE_NAME_FRONTEND }}:${{ github.sha }}
+    
+    # Wait for rollout
+    - name: Wait for deployment
+      run: |
+        kubectl rollout status deployment/todo-backend --timeout=5m
+        kubectl rollout status deployment/todo-frontend --timeout=5m
+    
+    # Verify deployment
+    - name: Verify deployment
+      run: |
+        kubectl get pods
+        kubectl get svc
+        kubectl get hpa
+
+  notify:
+    needs: [build-and-push, deploy-to-cloud]
+    runs-on: ubuntu-latest
+    if: always()
+    
+    steps:
+    - name: Notify on success
+      if: ${{ needs.deploy-to-cloud.result == 'success' }}
+      run: echo "✅ Deployment successful!"
+    
+    - name: Notify on failure
+      if: ${{ needs.deploy-to-cloud.result == 'failure' }}
+      run: |
+        echo "❌ Deployment failed!"
+        exit 1

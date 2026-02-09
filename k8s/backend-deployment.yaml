@@ -13,6 +13,11 @@ spec:
     metadata:
       labels:
         app: todo-backend
+      annotations:
+        dapr.io/enabled: "true"
+        dapr.io/app-id: "todo-backend"
+        dapr.io/app-port: "8000"
+        dapr.io/enable-api-logging: "true"
     spec:
       containers:
       - name: backend
@@ -31,6 +36,8 @@ spec:
             configMapKeyRef:
               name: todo-config
               key: DATABASE_URL
+        - name: DAPR_HTTP_PORT
+          value: "3500"
         resources:
           requests:
             cpu: 100m
